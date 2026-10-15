@@ -47,6 +47,14 @@ services:
     image: nginx:1.25-alpine
     container_name: stockbot-nginx
     restart: always
+    # certbot renews the cert on disk every 12h but has no way to tell this
+    # container to pick it up — nginx otherwise keeps serving whatever it
+    # loaded at last restart until it expires (see the Oct 2026 outage this
+    # fixed: cert was renewed weeks ahead on disk, nginx never reloaded, the
+    # old copy it was still holding finally expired and broke TLS for every
+    # visitor). A cheap periodic self-reload closes that gap without needing
+    # cross-container signaling or docker.sock access.
+    command: /bin/sh -c "while :; do sleep 6h; nginx -s reload; done & exec nginx -g 'daemon off;'"
     ports:
       - "80:80"
       - "443:443"
