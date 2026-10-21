@@ -98,10 +98,22 @@ def job_auto_login():
     """8:30 AM — Auto-login to Zerodha so token is ready before market open."""
     logger.info("[SCHEDULER] Running automated Zerodha login...")
     from services.auto_auth_service import auto_login_zerodha_sync
-    from services import alert_service
+    from services import alert_service, auth_health_service
     success, message = auto_login_zerodha_sync()
     if success:
         logger.info(f"[SCHEDULER] {message}")
+        # A "successful" login can still hand back a token that doesn't
+        # actually work (today's real incident: login succeeded, every
+        # subsequent call failed) — catch that now, before the 9:00 scan,
+        # instead of 4+ hours later.
+        if not auth_health_service.verify_now():
+            logger.error("[SCHEDULER] Auto-login reported success but live verification failed.")
+            alert_service.send_alert(
+                "⚠️ Jarvis: Zerodha login succeeded but isn't actually working",
+                "Auto-login at 8:30 AM reported success, but a follow-up live check "
+                "still failed. Manual auth needed: /api/auth/login-url",
+                via_email=True, via_whatsapp=False,
+            )
     else:
         logger.error(f"[SCHEDULER] Auto-login failed: {message}")
         alert_service.send_alert(
@@ -109,6 +121,26 @@ def job_auto_login():
             f"Auto-login at 8:30 AM failed.\nReason: {message}\n\nManual auth needed: /api/auth/login-url",
             via_email=True, via_whatsapp=False,
         )
+
+
+def job_token_heartbeat():
+    """
+    Twice an hour during market hours — a light backstop on top of the
+    reactive check (brokers.zerodha._on_token_rejected, fired the instant
+    any real call proves the token is dead). Catches the case where nothing
+    else happens to call the broker for a while, and gives a periodic
+    reminder while logged out by reusing the same throttled alert path the
+    reactive hook uses — not a second alert mechanism to keep in sync.
+    """
+    from services import auth_health_service
+    from config import settings as _settings
+
+    if not _settings.is_authenticated():
+        auth_health_service.on_token_invalidated(source="heartbeat_still_down")
+        return
+
+    if not auth_health_service.verify_now():
+        logger.error("[SCHEDULER] Token heartbeat: live verification failed despite is_authenticated()==True.")
 
 
 def job_premarket_scan():
@@ -413,6 +445,14 @@ def start_scheduler():
     _scheduler.add_job(
         job_auto_login, CronTrigger(day_of_week="mon-fri", hour=8, minute=30, timezone=IST),
         id="auto_login", replace_existing=True,
+    )
+
+    # Token health heartbeat, twice an hour during market hours — backstop
+    # on top of the reactive check in brokers.zerodha._on_token_rejected.
+    _scheduler.add_job(
+        job_token_heartbeat,
+        CronTrigger(day_of_week="mon-fri", hour="8-15", minute="15,45", timezone=IST),
+        id="token_heartbeat", replace_existing=True,
     )
 
     # Pre-market (weekdays 9:00 AM IST)

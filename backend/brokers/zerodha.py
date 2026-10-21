@@ -1,3 +1,5 @@
+import logging
+import threading
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 import pytz
@@ -5,10 +7,41 @@ from kiteconnect import KiteConnect
 from config import settings
 from .base import BaseBroker
 
+logger = logging.getLogger(__name__)
 IST = pytz.timezone("Asia/Kolkata")
 
 _instruments_cache: Dict[str, Dict] = {}
 _instruments_loaded: bool = False
+
+_token_invalidation_lock = threading.Lock()
+
+
+def _on_token_rejected(rejected_token: str):
+    """
+    Fired synchronously by kiteconnect's session_expiry_hook the instant any
+    real API call comes back with a TokenException (HTTP 403, Zerodha's
+    "Incorrect `api_key` or `access_token`." — i.e. the access token has
+    expired or been invalidated). Clears the stale token immediately so
+    settings.is_authenticated() stops lying, instead of only finding out
+    hours later — see the 2026-10-21 incident this fixes: every scan failed
+    silently for 4+ hours while /api/health kept reporting authenticated:
+    true. Deliberately does no slow work here — kiteconnect calls this
+    synchronously, inside whatever thread made the original request.
+    """
+    with _token_invalidation_lock:
+        # Guard against a slow, now-stale call's hook firing *after* a
+        # concurrent fresh login already set a new, good token — only clear
+        # if the token that just got rejected is still the active one.
+        if settings.get_access_token() != rejected_token:
+            return
+        settings.clear_token()
+        logger.error("[AUTH] Zerodha rejected the active access token — cleared, marking unauthenticated.")
+
+    try:
+        from services import auth_health_service
+        auth_health_service.on_token_invalidated(source="kite_session_expiry_hook")
+    except Exception as e:
+        logger.error(f"[AUTH] Could not hand off token invalidation to auth_health_service: {e}")
 
 INTERVAL_MAP = {
     "minute":   "minute",
@@ -27,8 +60,10 @@ class ZerodhaBroker(BaseBroker):
     def _client(self) -> KiteConnect:
         if not settings.is_authenticated():
             raise ValueError("Zerodha access token not set.")
+        tok = settings.get_access_token()
         kite = KiteConnect(api_key=settings.KITE_API_KEY)
-        kite.set_access_token(settings.get_access_token())
+        kite.set_access_token(tok)
+        kite.set_session_expiry_hook(lambda: _on_token_rejected(tok))
         return kite
 
     def _load_instruments(self, kite: KiteConnect):

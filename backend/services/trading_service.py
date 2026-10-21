@@ -20,7 +20,7 @@ import os
 import logging
 from datetime import datetime, date
 from typing import Dict, List, Optional, Tuple
-from dataclasses import dataclass, asdict, field
+from dataclasses import dataclass, asdict, field, fields
 
 import pytz
 
@@ -127,6 +127,17 @@ class ClosedTrade:
     capital_at_entry: float = 0.0
 
 
+# Known field names per dataclass, used to tolerate a trades.json saved by a
+# newer code version than the one currently running (e.g. right after a
+# revert) — see TradeState._load()'s per-record filtering below.
+_POSITION_FIELDS = {f.name for f in fields(Position)}
+_CLOSED_TRADE_FIELDS = {f.name for f in fields(ClosedTrade)}
+
+
+def _filtered(data: dict, known_fields: set) -> dict:
+    return {k: v for k, v in data.items() if k in known_fields}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Trade state (in-memory + persisted to JSON)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -137,6 +148,12 @@ class TradeState:
         self.closed_trades: List[ClosedTrade] = []
         self.capital: float = settings.TRADING_CAPITAL
         self.realized_pnl: float = 0.0
+        # Set when _load() can't fully trust what it read (unparseable file,
+        # or one or more records it had to drop). While set, save() refuses
+        # to overwrite the real trades.json/S3 backup with a possibly
+        # incomplete in-memory state — see save()'s guard below. Requires a
+        # human to look at trades.recovery.json and a restart to clear.
+        self._load_failed = False
         self._load()
 
     def _load(self):
@@ -146,23 +163,68 @@ class TradeState:
         try:
             with open(TRADES_FILE) as f:
                 data = json.load(f)
-            self.capital = data.get("capital", settings.TRADING_CAPITAL)
-            self.realized_pnl = data.get("realized_pnl", 0.0)
-            for sym, p in data.get("positions", {}).items():
-                self.positions[sym] = Position(**p)
-            for t in data.get("closed_trades", []):
-                self.closed_trades.append(ClosedTrade(**t))
         except Exception as e:
-            logger.warning(f"Could not load trade state: {e}")
+            logger.error(f"Could not read/parse trade state file — refusing to overwrite it: {e}")
+            self._load_failed = True
+            return
+
+        self.capital = data.get("capital", settings.TRADING_CAPITAL)
+        self.realized_pnl = data.get("realized_pnl", 0.0)
+
+        skipped = 0
+        for sym, p in data.get("positions", {}).items():
+            try:
+                self.positions[sym] = Position(**_filtered(p, _POSITION_FIELDS))
+            except Exception as e:
+                logger.error(f"Could not load position {sym}, skipping it: {e}")
+                skipped += 1
+        for t in data.get("closed_trades", []):
+            try:
+                self.closed_trades.append(ClosedTrade(**_filtered(t, _CLOSED_TRADE_FIELDS)))
+            except Exception as e:
+                logger.error(f"Could not load a closed trade record, skipping it: {e}")
+                skipped += 1
+
+        if skipped:
+            self._load_failed = True
+            logger.error(
+                f"{skipped} trade record(s) could not be loaded and were skipped — "
+                f"saving is paused until this is investigated (see trades.recovery.json "
+                f"after the next save attempt)."
+            )
+            try:
+                alert_service.send_alert(
+                    "⚠️ Jarvis: trade history partially failed to load",
+                    f"{skipped} record(s) in trades.json could not be loaded and were "
+                    f"skipped on startup (see backend logs for which). Saving to the "
+                    f"live file is paused so nothing already recorded gets silently "
+                    f"overwritten — a recovery copy will be written to "
+                    f"trades.recovery.json instead until this is fixed and the app "
+                    f"is restarted.",
+                    via_email=True, via_whatsapp=False,
+                )
+            except Exception as e:
+                logger.error(f"Could not send trade-load-failure alert: {e}")
 
     def save(self):
+        data = {
+            "capital": self.capital,
+            "realized_pnl": self.realized_pnl,
+            "positions": {sym: asdict(p) for sym, p in self.positions.items()},
+            "closed_trades": [asdict(t) for t in self.closed_trades[-500:]],  # keep last 500
+        }
+        if self._load_failed:
+            # Don't touch the real file (or its S3 backup) while we can't
+            # fully trust what's in memory — write a side file so nothing
+            # new is lost, instead of silently locking in a smaller history.
+            try:
+                recovery_path = os.path.join(DATA_DIR, "trades.recovery.json")
+                with open(recovery_path, "w") as f:
+                    json.dump(data, f, indent=2, default=str)
+            except Exception as e:
+                logger.error(f"Could not write recovery trade state: {e}")
+            return
         try:
-            data = {
-                "capital": self.capital,
-                "realized_pnl": self.realized_pnl,
-                "positions": {sym: asdict(p) for sym, p in self.positions.items()},
-                "closed_trades": [asdict(t) for t in self.closed_trades[-500:]],  # keep last 500
-            }
             with open(TRADES_FILE, "w") as f:
                 json.dump(data, f, indent=2, default=str)
             backup_service.backup_trades_file(TRADES_FILE)

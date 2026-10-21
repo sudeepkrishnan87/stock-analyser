@@ -148,12 +148,16 @@ app.include_router(signals.router,       prefix="/api/signals",  tags=["Signals"
 @app.get("/api/health")
 def health():
     from services.scheduler_service import get_scheduler_status
+    from services import auth_health_service
+    auth_status = auth_health_service.get_status()
     return {
         "status": "ok",
         "version": "2.0.0",
         "scheduler": get_scheduler_status(),
         "active_broker": settings.ACTIVE_BROKER,
         "zerodha_authenticated": settings.is_authenticated(),
+        "zerodha_token_last_verified_at": auth_status.get("last_verified_at"),
+        "zerodha_token_invalidated_at": auth_status.get("last_invalidated_at"),
         "fyers_authenticated": settings.is_fyers_authenticated(),
     }
 
