@@ -16,7 +16,7 @@ import hashlib
 import hmac
 import logging
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
@@ -58,6 +58,14 @@ class PendingSignal:
     est_is_hypothetical: bool = False
     est_sizing_breakdown: Optional[Dict] = None
     direction: str = "LONG"    # LONG | SHORT — SHORT is always INTRADAY (see trading_service.enter_trade)
+    # "The Lookout" — informational, never blocks the signal from queuing
+    # (a position might close before this gets approved either way). sector
+    # feeds the sector-concentration cap at approval time; market_regime is
+    # the Nifty trend read at signal time; warnings surfaces either one
+    # working against this signal, in plain language, before you approve.
+    sector: str = ""
+    market_regime: str = ""
+    warnings: List[str] = field(default_factory=list)
 
 
 _pending: Dict[str, PendingSignal] = {}
@@ -134,6 +142,26 @@ def add_pending_signal(
     sig.est_is_hypothetical = estimate["is_hypothetical"]
     sig.est_sizing_breakdown = estimate.get("sizing_breakdown")
 
+    # "The Lookout" — never blocks queuing, just informs. Wrapped defensively:
+    # a sector/regime lookup failing must never stop a signal from reaching
+    # the human who needs to see it.
+    try:
+        from services import sector_service, market_regime_service
+        sig.sector = sector_service.get_sector(symbol)
+        sig.market_regime = market_regime_service.get_regime().get("regime", "UNKNOWN")
+
+        warnings: List[str] = []
+        if sig.market_regime == "BEAR" and direction == "LONG":
+            warnings.append(f"Nifty is in a BEAR trend — this LONG signal is going against the broader market.")
+        elif sig.market_regime == "BULL" and direction == "SHORT":
+            warnings.append(f"Nifty is in a BULL trend — this SHORT signal is going against the broader market.")
+        cap_ok, cap_reason = trading_service.sector_cap_check(sig.sector, direction)
+        if not cap_ok:
+            warnings.append(f"Would be blocked at approval: {cap_reason}")
+        sig.warnings = warnings
+    except Exception as e:
+        logger.warning(f"[SIGNALS] Could not compute Lookout context for {symbol}: {e}")
+
     _pending[sig.id] = sig
     logger.info(f"[SIGNALS] Queued {symbol} for approval ({source}, {signal}, score {signal_score})")
     return sig
@@ -204,6 +232,8 @@ def approve_signal(signal_id: str) -> dict:
         signal_score=sig.signal_score,
         source=sig.source,
         reason=reason,
+        sector=sig.sector,
+        market_regime=sig.market_regime,
     )
     sig.status = "APPROVED"
     sig.resolution = result

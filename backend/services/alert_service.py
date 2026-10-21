@@ -192,6 +192,20 @@ def format_quantity_line(estimate: Optional[Dict]) -> str:
     return line
 
 
+def format_context_lines(sig) -> List[str]:
+    """
+    "The Lookout" — surfaces any sector-concentration/market-regime warnings
+    recorded on a PendingSignal (see signal_service.add_pending_signal),
+    right in the alert body. Never blocks the signal itself; this is purely
+    "here's context, you decide" — matching that these are warnings, not
+    hard gates (see market_regime_service's module docstring for why).
+    """
+    warnings = getattr(sig, "warnings", None)
+    if not warnings:
+        return []
+    return [f"   ⚠️  {w}" for w in warnings]
+
+
 def format_action_lines(action_links: Optional[Dict[str, str]]) -> List[str]:
     """
     Shared two-line "approve/reject" block appended to any alert body that has
@@ -329,6 +343,25 @@ def alert_partial_target_hit(
         f"\nHalf the profit is locked in. Letting the rest run."
     )
     return send_alert(f"🎯 PARTIAL TARGET: {symbol} (+{gain_pct:.2f}%, {qty_remaining} left)", body)
+
+
+def alert_breakeven_stop_hit(symbol: str, entry_price: float, exit_price: float, pnl: float) -> Dict:
+    """
+    The runner half (after a partial-target exit) got stopped at or above
+    its breakeven-protected floor — distinct from alert_stop_loss_hit,
+    which is a loss. This is a capital-protected close on a trade that
+    already banked a win on its first half.
+    """
+    body = (
+        f"🛡️ RUNNER STOPPED (protected) — {symbol}\n"
+        f"{'─' * 40}\n"
+        f"Entry    : ₹{entry_price:.2f}\n"
+        f"Exit     : ₹{exit_price:.2f}\n"
+        f"P&L      : ₹{pnl:+.2f} on this half\n"
+        f"\nThe runner's trail caught it — capital was already protected "
+        f"after the first half booked its profit."
+    )
+    return send_alert(f"🛡️ RUNNER STOPPED: {symbol} (₹{pnl:+.2f})", body)
 
 
 def alert_daily_report(report: Dict) -> Dict:

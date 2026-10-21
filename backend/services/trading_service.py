@@ -26,7 +26,7 @@ import pytz
 
 from config import settings
 from brokers.base import BaseBroker
-from services import alert_service, backup_service
+from services import alert_service, backup_service, sector_service
 
 logger = logging.getLogger(__name__)
 IST = pytz.timezone("Asia/Kolkata")
@@ -63,6 +63,37 @@ class Position:
     risk_amount: float = 0.0  # ₹ actually at risk (quantity * |entry - stop_loss|)
     capital_at_entry: float = 0.0  # _state.capital when sized, so the 2% risk math is auditable later
     partial_exit_done: bool = False  # True once the 50% target-hit profit booking has fired
+    # R = |entry_price - stop_loss| at entry — captured separately from
+    # stop_loss because stop_loss itself gets moved to breakeven after a
+    # partial exit, which would otherwise erase the original risk distance
+    # the post-target trail needs (see _update_trailing_stop). 0 for a
+    # position that had already passed its partial exit before this field
+    # existed — those fall back to LEGACY_TRAIL_PCT instead.
+    initial_risk_per_share: float = 0.0
+    initial_stop_loss: float = 0.0   # stop_loss before any breakeven move — audit/analytics only
+    initial_quantity: int = 0        # quantity before any partial exit — audit/analytics only
+    peak_price: float = 0.0          # best price seen so far (highest for LONG, lowest for SHORT)
+    sector: str = ""                 # from services.sector_service.get_sector(), for the sector cap + analytics
+    market_regime: str = ""          # Nifty regime AT ENTRY TIME, for later with/against-trend analysis
+
+    def __post_init__(self):
+        """
+        Backfills fields a caller doesn't need to pass explicitly at entry,
+        and that an older trades.json record won't have at all — both cases
+        look the same here (field absent -> dataclass default 0/""), so one
+        backfill handles both. initial_risk_per_share deliberately does NOT
+        get backfilled for a position already past its partial exit — by
+        then stop_loss has already moved to breakeven, so the original
+        entry/stop distance can no longer be reconstructed from it.
+        """
+        if self.initial_risk_per_share == 0 and not self.partial_exit_done:
+            self.initial_risk_per_share = abs(self.entry_price - self.stop_loss)
+        if self.initial_stop_loss == 0:
+            self.initial_stop_loss = self.stop_loss
+        if self.initial_quantity == 0:
+            self.initial_quantity = self.quantity
+        if self.peak_price == 0:
+            self.peak_price = self.entry_price
 
     def current_pnl(self, ltp: float) -> float:
         if self.direction == "LONG":
@@ -83,18 +114,22 @@ class Position:
         remainder — the runner is governed purely by stop_loss (moved to
         breakeven-or-better at that point) and the trailing stop, so it can
         keep capturing upside instead of being capped at the first target.
+        A stop hit after that point is labeled BREAKEVEN_STOP, not
+        STOP_LOSS — it's a materially different outcome (capital protected,
+        first half already booked a win) and the trade history should be
+        able to tell the two apart.
         """
+        stop_reason = "BREAKEVEN_STOP" if self.partial_exit_done else "STOP_LOSS"
         if self.direction == "LONG":
             if ltp <= self.stop_loss:
-                return True, "STOP_LOSS"
+                return True, stop_reason
             if not self.partial_exit_done and ltp >= self.target:
                 return True, "TARGET_HIT"
-            # Trailing stop: activate after 5% gain, trail at 3% below peak
             if self.trailing_sl > 0 and ltp <= self.trailing_sl:
                 return True, "TRAILING_STOP"
         else:  # SHORT
             if ltp >= self.stop_loss:
-                return True, "STOP_LOSS"
+                return True, stop_reason
             if not self.partial_exit_done and ltp <= self.target:
                 return True, "TARGET_HIT"
             if self.trailing_sl > 0 and ltp >= self.trailing_sl:
@@ -125,6 +160,14 @@ class ClosedTrade:
     reason: str = ""
     risk_amount: float = 0.0
     capital_at_entry: float = 0.0
+    # Carried through from Position at close, for analytics_service: did this
+    # trade reach its target, and how far past it did price go before
+    # reversing (peak_price vs target tells you whether a runner paid off).
+    initial_stop_loss: float = 0.0
+    target: float = 0.0
+    peak_price: float = 0.0
+    sector: str = ""
+    market_regime: str = ""
 
 
 # Known field names per dataclass, used to tolerate a trades.json saved by a
@@ -211,7 +254,7 @@ class TradeState:
             "capital": self.capital,
             "realized_pnl": self.realized_pnl,
             "positions": {sym: asdict(p) for sym, p in self.positions.items()},
-            "closed_trades": [asdict(t) for t in self.closed_trades[-500:]],  # keep last 500
+            "closed_trades": [asdict(t) for t in self.closed_trades[-settings.TRADE_HISTORY_CAP:]],
         }
         if self._load_failed:
             # Don't touch the real file (or its S3 backup) while we can't
@@ -522,11 +565,37 @@ def _tick_size_for(broker: BaseBroker, symbol: str) -> float:
 LIMIT_ORDER_BUFFER_PCT = 0.25
 
 
-def can_enter_trade() -> Tuple[bool, str]:
+def sector_cap_check(sector: str, direction: str) -> Tuple[bool, str]:
+    """
+    Pure, broker-free check so it can be previewed (e.g. as a warning on a
+    pending signal) without a live call. Counts only same-direction
+    positions — a LONG bank plus a SHORT bank offset each other, that isn't
+    concentration. A count cap, not a percentage: a percentage breaks down
+    at small position counts (1 of 5 slots filled = 20%, but the *next*
+    same-sector trade would already be 2 of 2 = 100%). UNKNOWN sector is
+    always allowed through — grouping every unmapped symbol into one
+    bucket would cause false blocks, not protect against anything real.
+    """
+    if not sector or sector == sector_service.UNKNOWN:
+        return True, "OK"
+    n = sum(
+        1 for p in _state.positions.values()
+        if p.sector == sector and p.direction == direction
+    )
+    if n >= settings.MAX_POSITIONS_PER_SECTOR:
+        return False, f"{n}/{settings.MAX_POSITIONS_PER_SECTOR} {direction} positions already open in {sector}."
+    return True, "OK"
+
+
+def can_enter_trade(sector: Optional[str] = None, direction: Optional[str] = None) -> Tuple[bool, str]:
     if len(_state.positions) >= settings.MAX_OPEN_POSITIONS:
         return False, f"Max {settings.MAX_OPEN_POSITIONS} positions already open."
     if _state.daily_pnl_pct <= -(settings.DAILY_LOSS_LIMIT_PCT):
         return False, f"Daily loss limit {settings.DAILY_LOSS_LIMIT_PCT}% reached."
+    if sector and direction:
+        ok, sector_reason = sector_cap_check(sector, direction)
+        if not ok:
+            return False, sector_reason
     # Same live-vs-saved capital basis as calculate_position_size() — otherwise
     # this gate can silently strangle new trades the same way _state.capital
     # going stale already did once (see _effective_capital's docstring).
@@ -549,6 +618,8 @@ def enter_trade(
     signal_score: float = 0.0,
     source: str = "MANUAL",
     reason: str = "",
+    sector: str = "",
+    market_regime: str = "",
 ) -> Optional[Dict]:
     """
     Enter a trade with full risk management.
@@ -556,6 +627,10 @@ def enter_trade(
     signal_score/source/reason are purely for the trade book's record of *why*
     this trade was taken — approve_signal() passes the originating signal's
     values; callers with no signal context (manual entry) leave the defaults.
+    sector/market_regime are likewise informational+gating: sector feeds the
+    sector-concentration cap below and gets recorded for later analytics;
+    market_regime is recorded only (Nifty trend at entry time), never gates —
+    see services/market_regime_service.py for why that's deliberate.
     """
     if direction == "SHORT" and (trade_type != "INTRADAY" or product != "MIS"):
         # Retail can't carry a cash-equity short overnight in India — no
@@ -564,7 +639,10 @@ def enter_trade(
         # SHORT+CNC is a bug worth surfacing, not papering over.
         return {"status": "REJECTED", "reason": "SHORT trades must be INTRADAY/MIS — cash-equity shorts can't be held overnight."}
 
-    ok, block_reason = can_enter_trade()
+    if not sector:
+        sector = sector_service.get_sector(symbol)
+
+    ok, block_reason = can_enter_trade(sector=sector, direction=direction)
     if not ok:
         logger.warning(f"Cannot enter trade for {symbol}: {block_reason}")
         return {"status": "REJECTED", "reason": block_reason}
@@ -575,28 +653,13 @@ def enter_trade(
         # is eligible for a fresh SHORT, and vice versa.
         return {"status": "REJECTED", "reason": f"Already in position for {symbol}"}
 
-    # Validate R:R
-    risk = abs(entry_price - stop_loss)
-    reward = abs(target - entry_price)
-    rr = reward / risk if risk > 0 else 0
-    if rr < 1.5:
-        return {"status": "REJECTED", "reason": f"R:R ratio {rr:.1f} below minimum 1.5"}
-
     broker = _get_broker()
-    sizing = _position_size_breakdown(entry_price, stop_loss, broker=broker)
-    quantity = sizing["final_shares"]
-    if quantity == 0:
-        return {
-            "status": "REJECTED",
-            "reason": "Position size is 0. Check capital, exposure, or available funds.",
-            "sizing_breakdown": sizing,
-        }
-
     tx_type = "BUY" if direction == "LONG" else "SELL"
 
-    # Price the marketable LIMIT order off live LTP, not the signal's (possibly
-    # stale, up to ~24h old for swing) entry_price — falls back to entry_price
-    # only if the live quote fetch itself fails.
+    # Price off the live LTP, not the signal's (possibly stale, up to ~24h
+    # old for swing) entry_price — the R:R check and position sizing below
+    # both need to reflect what the trade will ACTUALLY fill at. Falls back
+    # to the signal's entry_price only if the live quote fetch itself fails.
     try:
         ltp = broker.fetch_ltp(symbol)
     except Exception as e:
@@ -604,6 +667,47 @@ def enter_trade(
         ltp = entry_price
     buffer_mult = 1 + LIMIT_ORDER_BUFFER_PCT / 100 if tx_type == "BUY" else 1 - LIMIT_ORDER_BUFFER_PCT / 100
     limit_price = _round_to_tick(ltp * buffer_mult, _tick_size_for(broker, symbol))
+
+    # Reject outright if price already moved through the stop or the target
+    # since the signal was generated — there's no valid trade left to take.
+    if direction == "LONG":
+        if limit_price <= stop_loss:
+            return {"status": "REJECTED", "reason": f"Price has fallen to/through the stop (₹{limit_price} vs stop ₹{stop_loss}) since this signal was generated."}
+        if limit_price >= target:
+            return {"status": "REJECTED", "reason": f"Price has already reached the target (₹{limit_price} vs target ₹{target}) since this signal was generated."}
+    else:
+        if limit_price >= stop_loss:
+            return {"status": "REJECTED", "reason": f"Price has risen to/through the stop (₹{limit_price} vs stop ₹{stop_loss}) since this signal was generated."}
+        if limit_price <= target:
+            return {"status": "REJECTED", "reason": f"Price has already reached the target (₹{limit_price} vs target ₹{target}) since this signal was generated."}
+
+    # Validate R:R at the price the order will actually fill at — a swing
+    # signal can be up to 24h old, and the gap between the signal's price
+    # and the live fill price can turn a 1.5+ setup into something
+    # materially worse by the time it's approved.
+    risk = abs(limit_price - stop_loss)
+    reward = abs(target - limit_price)
+    rr = reward / risk if risk > 0 else 0
+    if rr < settings.MIN_RR:
+        signal_risk = abs(entry_price - stop_loss)
+        signal_reward = abs(target - entry_price)
+        signal_rr = signal_reward / signal_risk if signal_risk > 0 else 0
+        return {
+            "status": "REJECTED",
+            "reason": (
+                f"R:R at the real fill price is {rr:.2f}, below the {settings.MIN_RR} minimum "
+                f"(signal R:R was {signal_rr:.2f} @ ₹{entry_price}, live R:R {rr:.2f} @ ₹{limit_price})."
+            ),
+        }
+
+    sizing = _position_size_breakdown(limit_price, stop_loss, broker=broker)
+    quantity = sizing["final_shares"]
+    if quantity == 0:
+        return {
+            "status": "REJECTED",
+            "reason": "Position size is 0. Check capital, exposure, or available funds.",
+            "sizing_breakdown": sizing,
+        }
 
     if dry_run:
         return {
@@ -653,6 +757,8 @@ def enter_trade(
         reason=reason,
         risk_amount=round(quantity * risk, 2),
         capital_at_entry=round(_state.capital, 2),
+        sector=sector,
+        market_regime=market_regime,
     )
     _state.positions[symbol] = position
     _state.save()
@@ -729,6 +835,11 @@ def exit_trade(symbol: str, exit_price: float, reason: str = "MANUAL") -> Option
         reason=pos.reason,
         risk_amount=pos.risk_amount,
         capital_at_entry=pos.capital_at_entry,
+        initial_stop_loss=pos.initial_stop_loss,
+        target=pos.target,
+        peak_price=pos.peak_price,
+        sector=pos.sector,
+        market_regime=pos.market_regime,
     )
     _state.closed_trades.append(closed)
     _state.realized_pnl += pnl
@@ -738,6 +849,8 @@ def exit_trade(symbol: str, exit_price: float, reason: str = "MANUAL") -> Option
     # Send alert based on exit reason
     if reason == "STOP_LOSS":
         alert_service.alert_stop_loss_hit(symbol, pos.entry_price, exit_price, abs(pnl_pct))
+    elif reason == "BREAKEVEN_STOP":
+        alert_service.alert_breakeven_stop_hit(symbol, pos.entry_price, exit_price, pnl)
     elif reason == "TARGET_HIT":
         alert_service.alert_target_hit(symbol, pos.entry_price, exit_price, pnl_pct)
 
@@ -751,20 +864,95 @@ def exit_trade(symbol: str, exit_price: float, reason: str = "MANUAL") -> Option
     }
 
 
+def _update_trailing_stop(pos: Position, ltp: float) -> None:
+    """
+    Updates pos.peak_price and pos.trailing_sl/stop_loss in place. Never
+    loosens an existing trailing_sl/stop_loss — only ever ratchets in the
+    trade's favor. Three regimes:
+
+    1. Post-target runner (pos.partial_exit_done): trailed in multiples of
+       the trade's OWN risk (R = initial_risk_per_share), not a flat
+       percentage. Worst case gives back RUNNER_LOCK_GIVEBACK_R below the
+       target once it's been reached, however far price goes from there —
+       see docs/TRADING_LOGIC.md for the full worked payoff table. Falls
+       back to the old flat LEGACY_TRAIL_PCT only for a position that had
+       already passed its partial exit before this upgrade shipped (no
+       initial_risk_per_share to compute an R-based trail from).
+    2. Pre-target, PRE_TARGET_TRAIL_ENABLED: the old flat 5%-arm/3%-trail
+       behavior — restorable via config, not a code change. Off by default:
+       this was the main mechanism cutting winners short before they ever
+       reached their actual target (see the 2026-10 exit-mechanics review).
+    3. Pre-target, BREAKEVEN_AT_R > 0: once price has moved that many
+       multiples of R in the trade's favor, move stop_loss to breakeven.
+       Off (0) by default.
+    """
+    is_long = pos.direction == "LONG"
+    pos.peak_price = max(pos.peak_price, ltp) if is_long else min(pos.peak_price, ltp)
+    R = pos.initial_risk_per_share
+
+    if pos.partial_exit_done:
+        if R > 0:
+            if is_long:
+                candidate = max(
+                    pos.entry_price,
+                    pos.target - settings.RUNNER_LOCK_GIVEBACK_R * R,
+                    pos.peak_price - settings.RUNNER_TRAIL_R * R,
+                )
+                pos.trailing_sl = max(pos.trailing_sl, candidate)
+            else:
+                candidate = min(
+                    pos.entry_price,
+                    pos.target + settings.RUNNER_LOCK_GIVEBACK_R * R,
+                    pos.peak_price + settings.RUNNER_TRAIL_R * R,
+                )
+                pos.trailing_sl = candidate if pos.trailing_sl == 0 else min(pos.trailing_sl, candidate)
+        else:
+            # Legacy fallback — no R to anchor an R-based trail to.
+            pct = settings.LEGACY_TRAIL_PCT / 100
+            if is_long:
+                new_trail = round(ltp * (1 - pct), 2)
+                if new_trail > pos.trailing_sl:
+                    pos.trailing_sl = new_trail
+            else:
+                new_trail = round(ltp * (1 + pct), 2)
+                if pos.trailing_sl == 0 or new_trail < pos.trailing_sl:
+                    pos.trailing_sl = new_trail
+        return
+
+    if settings.PRE_TARGET_TRAIL_ENABLED:
+        pnl_pct = pos.current_pnl_pct(ltp)
+        if pnl_pct >= 5.0 and not pos.trailing_activated:
+            pos.trailing_sl = round(ltp * (0.97 if is_long else 1.03), 2)
+            pos.trailing_activated = True
+        elif pos.trailing_activated:
+            if is_long:
+                new_trail = round(ltp * 0.97, 2)
+                if new_trail > pos.trailing_sl:
+                    pos.trailing_sl = new_trail
+            else:
+                new_trail = round(ltp * 1.03, 2)
+                if new_trail < pos.trailing_sl:
+                    pos.trailing_sl = new_trail
+    elif settings.BREAKEVEN_AT_R > 0 and R > 0:
+        favorable_move = (ltp - pos.entry_price) if is_long else (pos.entry_price - ltp)
+        if favorable_move >= settings.BREAKEVEN_AT_R * R:
+            pos.stop_loss = max(pos.stop_loss, pos.entry_price) if is_long else min(pos.stop_loss, pos.entry_price)
+
+
 def _partial_exit_target(symbol: str, exit_price: float) -> Optional[Dict]:
     """
-    Target hit: book half the position now, lock that profit in as a closed
-    trade, and let the other half keep running — protected by moving its
-    stop-loss up to breakeven (never worse) and arming the trailing stop at
-    the current price. If the position is too small to split, falls back to
-    a full exit instead.
+    Target hit: book settings.PARTIAL_EXIT_FRACTION of the position now,
+    lock that profit in as a closed trade, and let the rest keep running —
+    protected by moving its stop-loss up to breakeven (never worse) and an
+    R-based trailing stop (see _update_trailing_stop). If the position is
+    too small to split, falls back to a full exit instead.
     """
     if symbol not in _state.positions:
         return None
     pos = _state.positions[symbol]
 
-    half_qty = pos.quantity // 2
-    if half_qty == 0:
+    exit_qty = int(pos.quantity * settings.PARTIAL_EXIT_FRACTION)
+    if exit_qty == 0 or exit_qty >= pos.quantity:
         return exit_trade(symbol, exit_price, "TARGET_HIT")
 
     broker = _get_broker()
@@ -775,7 +963,7 @@ def _partial_exit_target(symbol: str, exit_price: float) -> Optional[Dict]:
         order = broker.place_order(
             symbol=symbol,
             transaction_type=tx_type,
-            quantity=half_qty,
+            quantity=exit_qty,
             order_type="LIMIT",
             price=exit_limit_price,
             product="CNC" if pos.trade_type == "SWING" else "MIS",
@@ -786,12 +974,12 @@ def _partial_exit_target(symbol: str, exit_price: float) -> Optional[Dict]:
         return {"status": "ERROR", "reason": str(e)}
 
     per_share = (exit_price - pos.entry_price) if pos.direction == "LONG" else (pos.entry_price - exit_price)
-    pnl = per_share * half_qty
+    pnl = per_share * exit_qty
     pnl_pct = pos.current_pnl_pct(exit_price)
 
     closed = ClosedTrade(
         symbol=symbol,
-        quantity=half_qty,
+        quantity=exit_qty,
         entry_price=pos.entry_price,
         exit_price=exit_price,
         direction=pos.direction,
@@ -808,34 +996,38 @@ def _partial_exit_target(symbol: str, exit_price: float) -> Optional[Dict]:
         reason=pos.reason,
         risk_amount=pos.risk_amount,
         capital_at_entry=pos.capital_at_entry,
+        initial_stop_loss=pos.initial_stop_loss,
+        target=pos.target,
+        peak_price=pos.peak_price,
+        sector=pos.sector,
+        market_regime=pos.market_regime,
     )
     _state.closed_trades.append(closed)
     _state.realized_pnl += pnl
 
-    pos.quantity -= half_qty
+    pos.quantity -= exit_qty
     pos.partial_exit_done = True
     if pos.direction == "LONG":
         pos.stop_loss = max(pos.stop_loss, pos.entry_price)
-        pos.trailing_sl = round(exit_price * 0.97, 2)
     else:
         pos.stop_loss = min(pos.stop_loss, pos.entry_price)
-        pos.trailing_sl = round(exit_price * 1.03, 2)
     pos.trailing_activated = True
+    _update_trailing_stop(pos, exit_price)  # establishes the runner's initial R-based trail
     _state.save()
 
     alert_service.alert_partial_target_hit(
         symbol, pos.entry_price, exit_price, pnl_pct,
-        qty_closed=half_qty, qty_remaining=pos.quantity, new_stop_loss=pos.stop_loss,
+        qty_closed=exit_qty, qty_remaining=pos.quantity, new_stop_loss=pos.stop_loss,
     )
 
     logger.info(
-        f"Partial target exit {symbol}: booked {half_qty} @ {exit_price} (pnl=₹{pnl:.2f}); "
+        f"Partial target exit {symbol}: booked {exit_qty} @ {exit_price} (pnl=₹{pnl:.2f}); "
         f"{pos.quantity} left, SL now {pos.stop_loss}, trailing {pos.trailing_sl}"
     )
     return {
         "status": "PARTIAL_CLOSED",
         "symbol": symbol,
-        "qty_closed": half_qty,
+        "qty_closed": exit_qty,
         "qty_remaining": pos.quantity,
         "pnl": round(pnl, 2),
         "pnl_pct": round(pnl_pct, 2),
@@ -864,29 +1056,12 @@ def monitor_positions() -> List[Dict]:
             logger.warning(f"LTP fetch failed for {symbol}: {e}")
             continue
 
-        # Update trailing stop after 5% gain
         pnl_pct = pos.current_pnl_pct(ltp)
-        if pnl_pct >= 5.0 and not pos.trailing_activated:
-            if pos.direction == "LONG":
-                pos.trailing_sl = round(ltp * 0.97, 2)   # 3% below current
-            else:
-                pos.trailing_sl = round(ltp * 1.03, 2)
-            pos.trailing_activated = True
-            logger.info(f"Trailing stop activated for {symbol} at {pos.trailing_sl}")
-        elif pos.trailing_activated:
-            # Move trailing stop up (for LONG) or down (for SHORT)
-            if pos.direction == "LONG":
-                new_trail = round(ltp * 0.97, 2)
-                if new_trail > pos.trailing_sl:
-                    pos.trailing_sl = new_trail
-            else:
-                new_trail = round(ltp * 1.03, 2)
-                if new_trail < pos.trailing_sl:
-                    pos.trailing_sl = new_trail
+        _update_trailing_stop(pos, ltp)
 
         should_exit, reason = pos.should_exit(ltp)
         if should_exit:
-            if reason == "TARGET_HIT":
+            if reason == "TARGET_HIT" and settings.TARGET_EXIT_MODE != "FULL":
                 result = _partial_exit_target(symbol, ltp)
                 actions.append({"symbol": symbol, "action": "PARTIAL_EXIT", "reason": reason, "ltp": ltp, "result": result})
             else:

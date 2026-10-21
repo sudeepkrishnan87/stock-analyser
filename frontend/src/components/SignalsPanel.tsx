@@ -136,6 +136,16 @@ export default function SignalsPanel({ signals, onResolved }: Props) {
             <SizingMathTable symbol={s.symbol} b={s.est_sizing_breakdown} />
           )}
 
+          {!!s.warnings?.length && (
+            <div className="mt-3 bg-amber-950/30 rounded-lg border border-amber-700/40 p-3 text-xs space-y-1">
+              {s.warnings.map((w, i) => (
+                <p key={i} className="text-amber-300">
+                  ⚠️ {w}
+                </p>
+              ))}
+            </div>
+          )}
+
           {resultMsg[s.id] ? (
             <p className="mt-4 text-sm text-slate-300 bg-slate-900/60 rounded-lg px-3 py-2">
               {resultMsg[s.id]}

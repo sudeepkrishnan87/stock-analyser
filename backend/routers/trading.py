@@ -3,6 +3,7 @@ Trading endpoints:
   GET  /api/trading/portfolio          — live portfolio summary (P&L, positions)
   GET  /api/trading/positions          — open positions
   GET  /api/trading/history            — closed trade history
+  GET  /api/trading/analytics          — win rate/expectancy by source, sector, score band, etc.
   POST /api/trading/enter              — manually enter a trade
   POST /api/trading/exit/{symbol}      — manually exit a position
   POST /api/trading/exit-all-intraday  — square off all intraday before close
@@ -91,6 +92,31 @@ def open_positions():
 def trade_history(limit: int = Query(default=50, ge=1, le=200)):
     """Closed trade history, most recent first."""
     return {"trades": trading_service.get_trade_history(limit=limit)}
+
+
+@router.get("/analytics")
+def analytics(lookback_days: Optional[int] = Query(default=None, ge=1, le=3650)):
+    """
+    Win rate (with a 95% confidence interval), expectancy, avg win/loss R,
+    profit factor, etc. — broken down by source/direction/trade type/score
+    band/sector/symbol/exit reason. Computed live from trades.json on every
+    call; see services/analytics_service.py for why a partial-exit trade is
+    still counted as one trade, not two.
+    """
+    from services import analytics_service
+    return analytics_service.get_analytics(lookback_days=lookback_days)
+
+
+@router.get("/memory")
+def memory(
+    sector: Optional[str] = Query(default=None),
+    symbol: Optional[str] = Query(default=None),
+    lookback_days: int = Query(default=60, ge=1, le=3650),
+):
+    """HOT/COLD/NEUTRAL/INSUFFICIENT read for a sector or symbol — the
+    "memory" behind the Lookout's sector cap and future signal context."""
+    from services import analytics_service
+    return analytics_service.get_memory(sector=sector, symbol=symbol, lookback_days=lookback_days)
 
 
 @router.post("/enter")

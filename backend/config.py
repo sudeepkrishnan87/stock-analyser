@@ -86,6 +86,46 @@ class Settings:
     DAILY_LOSS_LIMIT_PCT: float = float(os.getenv("DAILY_LOSS_LIMIT_PCT", "3.0"))   # Stop trading at 3% daily loss
     MAX_OPEN_POSITIONS: int = int(os.getenv("MAX_OPEN_POSITIONS", "5"))
     ACTIVE_BROKER: str = os.getenv("ACTIVE_BROKER", "zerodha")   # zerodha | fyers
+    # Trade-history retention in TradeState.save() — was a hardcoded 500;
+    # configurable so the ScoreKeeper memory doesn't silently start
+    # forgetting trades once volume grows (see services/analytics_service.py).
+    TRADE_HISTORY_CAP: int = int(os.getenv("TRADE_HISTORY_CAP", "5000"))
+
+    # ── Exit mechanics ("Getaway Driver") ────────────────────────────────────
+    # Minimum R:R enter_trade() will actually fill at — re-checked against
+    # the live fill price, not just the signal's (possibly stale) entry
+    # price. See docs/TRADING_LOGIC.md and the 2026-10 exit-mechanics review.
+    MIN_RR: float = float(os.getenv("MIN_RR", "1.5"))
+    # The old standalone trailing stop (armed at a flat +5% gain, trailing
+    # 3% below peak) could fire *before* the real target was ever reached —
+    # often undermining the MIN_RR gate itself. Disabled by default; flip to
+    # restore the old behavior without a code change.
+    PRE_TARGET_TRAIL_ENABLED: bool = os.getenv("PRE_TARGET_TRAIL_ENABLED", "false").lower() == "true"
+    # If PRE_TARGET_TRAIL_ENABLED is false, an alternative (also off by
+    # default): move the stop to breakeven once price has moved this many
+    # multiples of the trade's own risk (R) in its favor, pre-target. 0 = off.
+    BREAKEVEN_AT_R: float = float(os.getenv("BREAKEVEN_AT_R", "0"))
+    # What happens at the original target: "PARTIAL_RUNNER" (book
+    # PARTIAL_EXIT_FRACTION now, let the rest run with an R-based trail) or
+    # "FULL" (close the whole position at target, simplest, fully capped at
+    # exactly the designed R:R).
+    TARGET_EXIT_MODE: str = os.getenv("TARGET_EXIT_MODE", "PARTIAL_RUNNER")
+    PARTIAL_EXIT_FRACTION: float = float(os.getenv("PARTIAL_EXIT_FRACTION", "0.5"))
+    # Post-target runner's trail, in multiples of the trade's own risk (R) —
+    # never gives back more than RUNNER_LOCK_GIVEBACK_R below the target
+    # once it's been reached, however far price goes from there.
+    RUNNER_TRAIL_R: float = float(os.getenv("RUNNER_TRAIL_R", "1.0"))
+    RUNNER_LOCK_GIVEBACK_R: float = float(os.getenv("RUNNER_LOCK_GIVEBACK_R", "0.5"))
+    # Fallback only for a position that reached its partial exit *before*
+    # this upgrade shipped (so it has no initial_risk_per_share to compute
+    # an R-based trail from) — same flat-percent behavior as before.
+    LEGACY_TRAIL_PCT: float = float(os.getenv("LEGACY_TRAIL_PCT", "3.0"))
+
+    # ── Portfolio concentration ("Lookout") ──────────────────────────────────
+    # Count-based, not percentage-based — a percentage cap breaks down at
+    # small position counts (e.g. 1 of 5 slots filled = 20%, but the *next*
+    # same-sector trade would already be 2 of 2 = 100%).
+    MAX_POSITIONS_PER_SECTOR: int = int(os.getenv("MAX_POSITIONS_PER_SECTOR", "2"))
 
     # ── Screener / Watchlist ─────────────────────────────────────────────────
     DEFAULT_WATCHLIST: list = [
@@ -96,6 +136,27 @@ class Settings:
         "NTPC", "POWERGRID", "COALINDIA", "ONGC", "BPCL",
         "DIVISLAB", "CIPLA", "EICHERMOT", "NESTLEIND", "ULTRACEMCO",
     ]
+    # Fixed map, not a live yfinance lookup — predictable, free, no rate-limit
+    # risk. yfinance's own sector labels are broad enough (e.g. every bank
+    # plus BAJFINANCE all land under "Financial Services") that a live call
+    # wouldn't actually be more precise for this watchlist. Falls back to
+    # fundamental_service's live sector for anything not listed here (see
+    # services/sector_service.py).
+    SECTOR_MAP: dict = {
+        "HDFCBANK": "FINANCIALS", "ICICIBANK": "FINANCIALS", "KOTAKBANK": "FINANCIALS",
+        "SBIN": "FINANCIALS", "AXISBANK": "FINANCIALS", "BAJFINANCE": "FINANCIALS",
+        "TCS": "IT", "INFY": "IT", "WIPRO": "IT", "TECHM": "IT", "HCLTECH": "IT",
+        "RELIANCE": "OIL_GAS", "ONGC": "OIL_GAS", "BPCL": "OIL_GAS",
+        "NTPC": "POWER", "POWERGRID": "POWER",
+        "COALINDIA": "MINING",
+        "HINDUNILVR": "FMCG", "ITC": "FMCG", "NESTLEIND": "FMCG",
+        "SUNPHARMA": "PHARMA", "DIVISLAB": "PHARMA", "CIPLA": "PHARMA",
+        "MARUTI": "AUTO", "EICHERMOT": "AUTO",
+        "TITAN": "CONSUMER", "ASIANPAINT": "CONSUMER",
+        "BHARTIARTL": "TELECOM",
+        "LT": "CAPGOODS",
+        "ULTRACEMCO": "CEMENT",
+    }
     SCAN_INTERVAL_MINUTES: int = int(os.getenv("SCAN_INTERVAL_MINUTES", "15"))
 
     CORS_ORIGINS: list = [

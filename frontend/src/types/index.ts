@@ -82,6 +82,12 @@ export interface PendingSignal {
   est_sizing_breakdown?: SizingBreakdown | null;
   direction: "LONG" | "SHORT";
   resolution?: SignalResolution | null;
+  // "The Lookout" — informational only, never blocks the signal from
+  // showing up. sector/market_regime are recorded for later analytics;
+  // warnings is what actually renders on the card.
+  sector?: string;
+  market_regime?: string;
+  warnings?: string[];
 }
 
 // Mirrors trading_service._position_size_breakdown() exactly — every intermediate

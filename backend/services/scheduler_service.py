@@ -186,6 +186,7 @@ def job_premarket_scan():
                         ttl_minutes=ttl,
                     )
                     lines.append(alert_service.format_quantity_line(_estimate_dict(sig)))
+                    lines += alert_service.format_context_lines(sig)
                     lines += alert_service.format_action_lines(signal_service.build_action_links(sig.id))
                 elif r.get("trade_suggestion_rejected"):
                     tr = r["trade_suggestion_rejected"]
@@ -405,6 +406,7 @@ def job_swing_scan():
                         ttl_minutes=24 * 60,
                     )
                     lines.append(alert_service.format_quantity_line(_estimate_dict(sig)))
+                    lines += alert_service.format_context_lines(sig)
                     lines += alert_service.format_action_lines(signal_service.build_action_links(sig.id))
                 elif r.get("trade_suggestion_rejected"):
                     tr = r["trade_suggestion_rejected"]
