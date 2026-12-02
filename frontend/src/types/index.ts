@@ -181,6 +181,12 @@ export interface OpenPosition extends TradeReasoning {
   broker: string;
   order_id: string;
   partial_exit_done: boolean;
+  // Set when a price move too large to be real (bonus/split/corporate
+  // action, or a data glitch) is detected — auto stop-loss/target checks
+  // pause until reviewed via POST /resume-monitoring. See the 2026-11-30
+  // TECHM incident this was built to prevent.
+  exit_paused: boolean;
+  exit_paused_reason: string;
 }
 
 export interface ClosedTrade extends TradeReasoning {

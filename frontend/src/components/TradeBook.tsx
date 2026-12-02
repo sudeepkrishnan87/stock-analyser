@@ -143,7 +143,7 @@ export default function TradeBook() {
               </thead>
               <tbody className="divide-y divide-slate-800">
                 {positions.map((p) => (
-                  <tr key={p.symbol} className="bg-slate-900/40 hover:bg-slate-800/60">
+                  <tr key={p.symbol} className={p.exit_paused ? "bg-amber-950/40 hover:bg-amber-950/60" : "bg-slate-900/40 hover:bg-slate-800/60"}>
                     <td className="px-3 py-2 font-semibold">
                       {p.symbol}
                       <span className="ml-1.5 text-xs text-slate-500">{p.direction}</span>
@@ -154,6 +154,17 @@ export default function TradeBook() {
                         >
                           Partial booked
                         </span>
+                      )}
+                      {p.exit_paused && (
+                        <span
+                          className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 animate-pulse"
+                          title={p.exit_paused_reason}
+                        >
+                          ⏸️ Auto-exit paused — needs review
+                        </span>
+                      )}
+                      {p.exit_paused && (
+                        <p className="mt-1 text-xs font-normal text-amber-300/90 max-w-xl">{p.exit_paused_reason}</p>
                       )}
                     </td>
                     <td className="px-3 py-2">

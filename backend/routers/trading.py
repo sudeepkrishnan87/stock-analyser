@@ -6,6 +6,7 @@ Trading endpoints:
   GET  /api/trading/analytics          — win rate/expectancy by source, sector, score band, etc.
   POST /api/trading/enter              — manually enter a trade
   POST /api/trading/exit/{symbol}      — manually exit a position
+  POST /api/trading/positions/{symbol}/resume-monitoring — clear an abnormal-gap pause
   POST /api/trading/exit-all-intraday  — square off all intraday before close
   GET  /api/trading/can-trade          — check risk gates
   POST /api/trading/dry-run            — simulate a trade (no order placed)
@@ -82,6 +83,8 @@ def open_positions():
                 "risk_amount": p.risk_amount,
                 "capital_at_entry": p.capital_at_entry,
                 "partial_exit_done": p.partial_exit_done,
+                "exit_paused": p.exit_paused,
+                "exit_paused_reason": p.exit_paused_reason,
             }
             for sym, p in state.positions.items()
         ],
@@ -189,6 +192,33 @@ def exit_trade(symbol: str, exit_price: Optional[float] = Query(default=None)):
             raise HTTPException(status_code=502, detail=f"Could not fetch LTP: {e}")
 
     result = trading_service.exit_trade(symbol, exit_price, reason="MANUAL")
+    return result
+
+
+class ResumeMonitoringRequest(BaseModel):
+    # All optional — omit any you don't need to change. Supply these when
+    # you've confirmed a bonus/split and worked out the adjusted numbers
+    # yourself; leave them all blank to just resume as-is (e.g. if it turned
+    # out to be a data glitch, not a real corporate action).
+    new_stop_loss: Optional[float] = None
+    new_target: Optional[float] = None
+    new_quantity: Optional[int] = None
+
+
+@router.post("/positions/{symbol}/resume-monitoring")
+def resume_monitoring(symbol: str, body: ResumeMonitoringRequest = ResumeMonitoringRequest()):
+    """
+    Clears an abnormal-gap pause (see trading_service._check_abnormal_gap)
+    after you've reviewed it — e.g. confirmed a bonus issue or stock split
+    via NSE's corporate-action announcements or recent news, and adjusted
+    the stop-loss/target/quantity to match.
+    """
+    symbol = symbol.upper().strip()
+    result = trading_service.resume_monitoring(
+        symbol, new_stop_loss=body.new_stop_loss, new_target=body.new_target, new_quantity=body.new_quantity,
+    )
+    if result.get("status") == "ERROR":
+        raise HTTPException(status_code=404, detail=result["reason"])
     return result
 
 

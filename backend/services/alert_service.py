@@ -364,6 +364,34 @@ def alert_breakeven_stop_hit(symbol: str, entry_price: float, exit_price: float,
     return send_alert(f"🛡️ RUNNER STOPPED: {symbol} (₹{pnl:+.2f})", body)
 
 
+def alert_abnormal_gap_paused(symbol: str, old_price: float, new_price: float, gap_pct: float, direction: str) -> Dict:
+    """
+    Fired the instant monitor_positions() sees a price move too large to be
+    real organic movement between two checks — built after a 2026-11-30
+    Tech Mahindra 1:1 bonus issue halved the price overnight and the old
+    code sold at a logged "-50% stop-loss" that was actually flat (-0.12%)
+    once the bonus was accounted for. No order gets placed until a human
+    reviews this — see trading_service.resume_monitoring().
+    """
+    body = (
+        f"⏸️ AUTO-EXIT PAUSED — {symbol} ({direction})\n"
+        f"{'─' * 40}\n"
+        f"Last known price : ₹{old_price:.2f}\n"
+        f"Now               : ₹{new_price:.2f}\n"
+        f"Moved             : {gap_pct:.1f}% in one check — far beyond normal movement\n"
+        f"\nThis almost never happens organically. Likely causes:\n"
+        f"  • A bonus issue or stock split (check NSE corporate actions / recent news "
+        f"for {symbol} — if the share count changed, the price is SUPPOSED to move "
+        f"like this, it isn't a real gain/loss)\n"
+        f"  • A demerger, buyback, or other corporate action\n"
+        f"  • A data glitch\n"
+        f"\nNo exit order has been placed. Jarvis will NOT auto-sell this position "
+        f"until you review and resume it — adjust the stop-loss/target/quantity first "
+        f"if you confirm a split/bonus (POST /api/trading/positions/{symbol}/resume-monitoring)."
+    )
+    return send_alert(f"⏸️ PAUSED: {symbol} moved {gap_pct:.0f}% — needs your review", body, via_email=True, via_whatsapp=True)
+
+
 def alert_daily_report(report: Dict) -> Dict:
     pnl = report.get("daily_pnl", 0)
     emoji = "📈" if pnl >= 0 else "📉"

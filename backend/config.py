@@ -127,6 +127,18 @@ class Settings:
     # same-sector trade would already be 2 of 2 = 100%).
     MAX_POSITIONS_PER_SECTOR: int = int(os.getenv("MAX_POSITIONS_PER_SECTOR", "2"))
 
+    # ── Corporate-action / data-glitch circuit breaker ───────────────────────
+    # A single-tick price move at or beyond this percent (vs the previous
+    # monitor_positions() check, every 5-15 min) pauses automatic exits for
+    # that position instead of acting on it — built after a 2026-11-30 Tech
+    # Mahindra 1:1 bonus issue halved the price overnight and the old code
+    # sold at what it logged as a "-50% stop-loss" that was actually flat
+    # (-0.12%) once the bonus is accounted for. No large/mid-cap NSE stock
+    # organically moves this much between two 15-minute checks — it's a
+    # bonus/split/corporate action or a data error, either way something a
+    # human needs to look at before any order gets placed on it.
+    ABNORMAL_GAP_PCT: float = float(os.getenv("ABNORMAL_GAP_PCT", "20.0"))
+
     # ── Screener / Watchlist ─────────────────────────────────────────────────
     DEFAULT_WATCHLIST: list = [
         "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK",

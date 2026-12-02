@@ -75,6 +75,18 @@ class Position:
     peak_price: float = 0.0          # best price seen so far (highest for LONG, lowest for SHORT)
     sector: str = ""                 # from services.sector_service.get_sector(), for the sector cap + analytics
     market_regime: str = ""          # Nifty regime AT ENTRY TIME, for later with/against-trend analysis
+    # Corporate-action circuit breaker (see _check_abnormal_gap / the 2026-11-30
+    # TECHM incident: a 1:1 bonus issue halved the price overnight, and with no
+    # awareness of that, monitor_positions() compared the new, correctly-halved
+    # price against the OLD, un-adjusted stop-loss and sold at a "-50%" loss
+    # that was actually flat (-0.12%) once you account for the bonus). Any
+    # single-tick price move this large almost never happens organically —
+    # it's a bonus/split/corporate-action adjustment or a data glitch, not a
+    # real crash — so it pauses automatic exits for a human to look at,
+    # instead of confidently taking the wrong large action.
+    last_known_price: float = 0.0    # LTP as of the previous monitor_positions() tick
+    exit_paused: bool = False        # True once an abnormal gap has been flagged
+    exit_paused_reason: str = ""
 
     def __post_init__(self):
         """
@@ -1037,6 +1049,56 @@ def _partial_exit_target(symbol: str, exit_price: float) -> Optional[Dict]:
     }
 
 
+def _check_abnormal_gap(pos: Position, ltp: float) -> Optional[float]:
+    """
+    Returns the gap % if ltp has moved implausibly far from the last known
+    price (a bonus issue, stock split, demerger, or a bad data tick — never
+    organic movement at this scale between two 5-15 minute checks), else
+    None. See ABNORMAL_GAP_PCT's docstring in config.py for the incident
+    this exists to prevent.
+    """
+    if pos.last_known_price <= 0:
+        return None
+    gap_pct = abs(ltp - pos.last_known_price) / pos.last_known_price * 100
+    return gap_pct if gap_pct >= settings.ABNORMAL_GAP_PCT else None
+
+
+def resume_monitoring(
+    symbol: str, new_stop_loss: Optional[float] = None,
+    new_target: Optional[float] = None, new_quantity: Optional[int] = None,
+) -> Dict:
+    """
+    Clears an exit_paused flag after a human has reviewed an abnormal-gap
+    pause (see _check_abnormal_gap) — confirmed a corporate action (and
+    optionally supplied adjusted stop/target/quantity to match it), or
+    confirmed it's safe to resume as-is. last_known_price resets to 0 so
+    the next tick re-baselines fresh instead of immediately comparing
+    against the stale pre-pause price.
+    """
+    if symbol not in _state.positions:
+        return {"status": "ERROR", "reason": f"No open position for {symbol}"}
+    pos = _state.positions[symbol]
+    if not pos.exit_paused:
+        return {"status": "ERROR", "reason": f"{symbol} is not paused."}
+
+    if new_stop_loss is not None:
+        pos.stop_loss = new_stop_loss
+    if new_target is not None:
+        pos.target = new_target
+    if new_quantity is not None:
+        pos.quantity = new_quantity
+    pos.exit_paused = False
+    pos.exit_paused_reason = ""
+    pos.last_known_price = 0.0
+    _state.save()
+
+    logger.info(f"Resumed monitoring for {symbol} (stop={pos.stop_loss}, target={pos.target}, qty={pos.quantity})")
+    return {
+        "status": "RESUMED", "symbol": symbol,
+        "stop_loss": pos.stop_loss, "target": pos.target, "quantity": pos.quantity,
+    }
+
+
 def monitor_positions() -> List[Dict]:
     """
     Check all open positions against current LTP.
@@ -1056,6 +1118,26 @@ def monitor_positions() -> List[Dict]:
             logger.warning(f"LTP fetch failed for {symbol}: {e}")
             continue
 
+        if pos.exit_paused:
+            actions.append({"symbol": symbol, "action": "EXIT_PAUSED", "ltp": ltp, "reason": pos.exit_paused_reason})
+            continue
+
+        gap_pct = _check_abnormal_gap(pos, ltp)
+        if gap_pct is not None:
+            pos.exit_paused = True
+            pos.exit_paused_reason = (
+                f"Price moved {gap_pct:.1f}% since the last check (₹{pos.last_known_price:.2f} → "
+                f"₹{ltp:.2f}) — far beyond normal single-cycle movement. Likely a bonus issue, stock "
+                f"split, or other corporate action that mechanically changed the share price without "
+                f"changing the business's value (occasionally: a data error). Automatic stop-loss/"
+                f"target checks are PAUSED for this position until you review and resume via "
+                f"POST /api/trading/positions/{symbol}/resume-monitoring."
+            )
+            alert_service.alert_abnormal_gap_paused(symbol, pos.last_known_price, ltp, gap_pct, pos.direction)
+            actions.append({"symbol": symbol, "action": "EXIT_PAUSED", "ltp": ltp, "gap_pct": round(gap_pct, 2)})
+            continue
+
+        pos.last_known_price = ltp
         pnl_pct = pos.current_pnl_pct(ltp)
         _update_trailing_stop(pos, ltp)
 
